@@ -111,13 +111,38 @@ jobs:
           fi
 
       # fat LTO 在链接最后一步要几个 GB 常驻内存，公共 runner 是 16 GB，
-      # 加一块 swap 兜底，免得 40 分钟的构建卡在 link 上被 OOM 杀掉。
-      - name: Add swap (insurance for the LTO link)
+      # 加一块 swap 兜底。这一步纯属保险，失败也必须让 job 继续跑：
+      #  - 有的 runner 镜像自带 swap，/swapfile 已经被 swapon（busy），再 fallocate
+      #    就是 "Text file busy"；这里先看 swapon --show，有 swap 就跳过；
+      #  - 路径用 /swapfile-ci，避免和镜像自带的撞名；
+      #  - continue-on-error 兜底，任何失败都只留个警告。
+      - name: Add swap (best effort, insurance for the LTO link)
+        continue-on-error: true
         run: |
-          sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile || echo "::warning::could not enable swap, continuing"
+          echo "--- before ---"
+          free -h
+          if swapon --show 2>/dev/null | grep -q .; then
+            echo "swap is already active on this runner, nothing to do"
+            exit 0
+          fi
+          SWAP=/swapfile-ci
+          sudo rm -f "$SWAP"
+          if sudo fallocate -l 4G "$SWAP"; then
+            echo "allocated with fallocate"
+          elif sudo dd if=/dev/zero of="$SWAP" bs=1M count=4096 status=none; then
+            echo "allocated with dd"
+          else
+            echo "::warning::could not create $SWAP, continuing without swap"
+            sudo rm -f "$SWAP"
+            exit 0
+          fi
+          sudo chmod 600 "$SWAP"
+          if sudo mkswap "$SWAP" && sudo swapon "$SWAP"; then
+            echo "swap enabled at $SWAP"
+          else
+            echo "::warning::could not enable $SWAP, continuing without swap"
+          fi
+          echo "--- after ---"
           free -h
 
       # musl.cc 的预编译工具链：gcc / binutils / libgcc / musl sysroot 全在一个包里。
