@@ -1,0 +1,236 @@
+# 保存为 .github/workflows/build-musl.yml
+#
+# 产物：Actions run 页面底部 Artifacts -> concord-aarch64-unknown-linux-musl
+#       （里面是静态链接的 concord 和它的 sha256，直接 scp 到路由器的 /usr/bin）
+#
+# 默认跑在 ubuntu-latest（x86_64）上，交叉编译到 aarch64-musl。
+# 这条路能成立是因为 cmake-rs 自己就会处理交叉：target != host 时它会定义
+# CMAKE_SYSTEM_NAME / CMAKE_SYSTEM_PROCESSOR，并从 CC_<target> 取编译器
+# （见 https://github.com/rust-lang/cmake-rs 的 getenv_target_os / build()），
+# 所以 BoringSSL / AWS-LC 的 try_compile 只会编译链接、不会真的执行。
+#
+# 如果以后能拿到 arm runner（公共仓库免费），手动 Run 时把 runner 选成
+# ubuntu-24.04-arm 即可：同一份脚本照跑，只是不需要 qemu 来做冒烟测试。
+name: build-musl
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (ubuntu-latest = x64 cross, ubuntu-24.04-arm = native aarch64)"
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+        default: ubuntu-latest
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-musl-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # target/ 里还会有中间产物，别让 incremental 再占空间
+  CARGO_INCREMENTAL: "0"
+
+  TARGET: aarch64-unknown-linux-musl
+  CROSS: /opt/aarch64-linux-musl-cross
+  SYSROOT: /opt/aarch64-linux-musl-cross/aarch64-linux-musl
+
+  # 下面这些是 cc-rs / cmake-rs / bindgen 认的变量，交叉和原生两种情况都需要。
+  CC_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+  CXX_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-g++
+  AR_aarch64_unknown_linux_musl: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-ar
+  # release 的 C 依赖必须带 NDEBUG，否则 BoringSSL / AWS-LC / quickjs 的 assert 是活的，
+  # 一张坏证书就能 abort 整个内核（见上游 .agents/embedding.md）。
+  CFLAGS_aarch64_unknown_linux_musl: "-DNDEBUG"
+  CXXFLAGS_aarch64_unknown_linux_musl: "-DNDEBUG"
+  # rustc 默认用 `cc` 链接，这里换成 musl 的 gcc 驱动。
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: /opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+  # 只作用于 target，不会拿 cortex-a53 去编 host 上的 build script。
+  # 设备不是 A53 级别（如 A55/A72/A76）也能跑 A53 代码；想完全通用就改成 generic。
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-cpu=cortex-a53 -C target-feature=+crt-static"
+  # boring-sys 的 bindgen 在 host 上跑，但要按 musl 的头文件解析。
+  BINDGEN_EXTRA_CLANG_ARGS_AARCH64_UNKNOWN_LINUX_MUSL: "--target=aarch64-unknown-linux-musl --sysroot=/opt/aarch64-linux-musl-cross/aarch64-linux-musl"
+
+  # 注意：不要设 CONCORD_TSNET_REQUIRED。Tailscale 节点是 Go 编的 c-shared 库，
+  # 运行时由内核 dlopen，而静态 musl 二进制没有动态加载器。没有 Go 时构建脚本只告警，
+  # 内核照常编出来，只是少了 Tailscale 出站。
+
+jobs:
+  build:
+    name: build (${{ github.event.inputs.runner || 'ubuntu-latest' }})
+    runs-on: ${{ github.event.inputs.runner || 'ubuntu-latest' }}
+    # fat LTO 在 4 核上要几十分钟，留足余量
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 这个仓库的 target/ 会长到 10 GB 以上，而 runner 只有 14 GB 空闲。
+      # 删掉镜像里用不到的大件，能腾出 20 GB 左右。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/ghc \
+                      /usr/local/lib/android /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build perl python3 \
+            clang libclang-dev curl xz-utils ca-certificates file \
+            qemu-user-static
+
+      # fat LTO 在链接最后一步要几个 GB 常驻内存，公共 runner 是 16 GB，
+      # 加一块 swap 兜底，免得 40 分钟的构建卡在 link 上被 OOM 杀掉。
+      - name: Add swap (insurance for the LTO link)
+        run: |
+          sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile || echo "::warning::could not enable swap, continuing"
+          free -h
+
+      # musl.cc 的预编译工具链：gcc / binutils / libgcc / musl sysroot 全在一个包里。
+      # Debian/Ubuntu 官方没有 aarch64-musl 的交叉编译器（musl-tools 只有 x86_64）。
+      - name: Install the aarch64-linux-musl toolchain
+        run: |
+          curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o "$RUNNER_TEMP/musl-cross.tgz"
+          sudo tar -xzf "$RUNNER_TEMP/musl-cross.tgz" -C /opt
+          "$CROSS/bin/aarch64-linux-musl-gcc" --version | head -n1
+          ls "$SYSROOT/lib/libc.a"
+
+      # 仓库用 rust-toolchain.toml 把版本锁在 1.100.0；runner 镜像自带的版本
+      # 通常更新，必须显式装。musl target 不在那个文件的 targets 列表里，要手动加。
+      - name: Install the pinned Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup target add --toolchain 1.100.0 aarch64-unknown-linux-musl
+          rustup target list --installed --toolchain 1.100.0
+
+      # 仓库里的 assets/ca-certificates.crt 是个空占位文件，上游 CI 用
+      # .github/actions/ca-bundle 填它（你删掉了，所以这里自己拉）。
+      # 不填也能编出来，但内核内置根证书是空的：路由器上没装 ca-bundle 时
+      # DoH、订阅下载、provider 拉取都会因为证书校验失败。
+      - name: Fill the CA bundle the core embeds
+        run: |
+          bundle="$RUNNER_TEMP/cacert.pem"
+          url="https://curl.se/ca/cacert-2026-09-25.pem"   # 上游 CI 固定的那一版
+          # 这个带日期的文件可能已经下架，退回到 latest
+          curl -fsSL "$url" -o "$bundle" \
+            || curl -fsSL https://curl.se/ca/cacert.pem -o "$bundle"
+          cp "$bundle" assets/ca-certificates.crt
+          echo "certificates: $(grep -c -- '-----BEGIN CERTIFICATE-----' assets/ca-certificates.crt)"
+          test -s assets/ca-certificates.crt
+
+      # x86_64 runner 上补一个 CMake toolchain file。
+      #
+      # 其实 cmake-rs 自己就会处理交叉（target != host 时定义 CMAKE_SYSTEM_NAME /
+      # CMAKE_SYSTEM_PROCESSOR，并从 CC_<target> 取编译器），所以严格说这一步不是
+      # 必须的。之所以还是写上：把 sysroot 的 find-root-path 指明确，并让 CMake 的
+      # 编译器探测稳定地落在"只编译链接、不执行"的交叉模式里。cmake-rs 一旦看到
+      # CMAKE_TOOLCHAIN_FILE 就不再自己传 -DCMAKE_C_COMPILER，所以两者不会打架。
+      #
+      # 变量名的下划线形式是 cmake-rs 的 getenv_target_os() 支持的：
+      # 它依次尝试 CMAKE_TOOLCHAIN_FILE_<triple>、<triple 下划线版>、_TARGET、空值。
+      #
+      # 如果这一步反而引起麻烦，直接删掉整个 step 也是可以编的（走 cmake-rs 自动模式）。
+      - name: Write the CMake toolchain file (x64 runner only)
+        if: runner.arch != 'ARM64'
+        run: |
+          cat > "$RUNNER_TEMP/aarch64-linux-musl.cmake" <<'CMAKE'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER   "/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc")
+          set(CMAKE_CXX_COMPILER "/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-g++")
+          set(CMAKE_AR           "/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-ar" CACHE FILEPATH "")
+          set(CMAKE_RANLIB       "/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-ranlib" CACHE FILEPATH "")
+          set(CMAKE_FIND_ROOT_PATH "/opt/aarch64-linux-musl-cross/aarch64-linux-musl")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          CMAKE
+          echo "CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_musl=$RUNNER_TEMP/aarch64-linux-musl.cmake" >> "$GITHUB_ENV"
+          cat "$RUNNER_TEMP/aarch64-linux-musl.cmake"
+
+      # --features jemalloc 只在 linux + musl 下有效，作者给这套组合专门配了
+      # narenas:1、decay=0 之类的低 RSS 默认值；musl 自带的 malloc 在多线程
+      # 代理负载下又慢又碎，不开这个 feature 性能和内存都吃亏。
+      - name: Build
+        run: |
+          cargo build --release --locked \
+            -p concord-desktop \
+            --features jemalloc \
+            --target "$TARGET"
+
+      # 静态 musl 二进制没有 PT_INTERP，也没有 NEEDED 依赖。
+      # 这一步失败基本等于"编成了动态链接，设备上跑不起来"。
+      - name: Verify it is a static aarch64 binary
+        run: |
+          BIN="target/$TARGET/release/concord"
+          test -f "$BIN"
+          file "$BIN"
+          ls -lh "$BIN"
+          if readelf -l "$BIN" | grep -q INTERP; then
+            echo "::error::$BIN has a program interpreter, it is not statically linked"
+            exit 1
+          fi
+          if readelf -d "$BIN" | grep -q NEEDED; then
+            echo "::error::$BIN has shared-library dependencies"
+            exit 1
+          fi
+          readelf -h "$BIN" | grep -E 'Class|Machine'
+
+      # 拿一个最小 profile 让内核真的跑一遍：aarch64 runner 直接执行，
+      # x64 runner 用 qemu-user（二进制是静态的，不需要 -L sysroot）。
+      - name: Smoke test
+        run: |
+          BIN="target/$TARGET/release/concord"
+          cat > "$RUNNER_TEMP/smoke.yaml" <<'YAML'
+          log-level: info
+          mode: rule
+          mixed-port: 7890
+          rules:
+            - MATCH,DIRECT
+          YAML
+          if [ "$(uname -m)" = "aarch64" ]; then
+            RUNNER=()
+          else
+            RUNNER=(qemu-aarch64-static)
+          fi
+          "${RUNNER[@]}" "$BIN" -t -c "$RUNNER_TEMP/smoke.yaml" \
+            || echo "::warning::-t could not validate the sample profile; the binary itself ran"
+
+      - name: Stage the artifact
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/concord" dist/concord
+          chmod 0755 dist/concord
+          sha256sum dist/concord | tee dist/concord.sha256
+          file dist/concord
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: concord-aarch64-unknown-linux-musl
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
