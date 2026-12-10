@@ -89,8 +89,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build perl python3 \
-            clang libclang-dev curl xz-utils ca-certificates file \
-            qemu-user-static
+            clang libclang-dev curl xz-utils ca-certificates file
+
+          # qemu 只用于冒烟测试，装不上不影响出产物。
+          # Ubuntu 24.04 起 qemu-user-static 变成了虚拟包（提供者是
+          # qemu-user-binfmt / qemu-user-binfmt-hwe），直接装会报
+          # "has no installation candidate"，所以按名字依次退让。
+          # qemu-user 排在第一位：它是动态链接的模拟器，没有 binfmt 注册的
+          # postinst，在 CI 里最不容易出岔子；跑静态目标程序完全够用。
+          installed=""
+          for pkg in qemu-user qemu-user-static qemu-user-binfmt; do
+            if sudo apt-get install -y --no-install-recommends "$pkg"; then
+              installed="$pkg"
+              break
+            fi
+          done
+          if [ -z "$installed" ]; then
+            echo "::warning::no qemu package could be installed; the smoke test will be skipped"
+          else
+            echo "installed $installed"
+          fi
 
       # fat LTO 在链接最后一步要几个 GB 常驻内存，公共 runner 是 16 GB，
       # 加一块 swap 兜底，免得 40 分钟的构建卡在 link 上被 OOM 杀掉。
@@ -109,7 +127,13 @@ jobs:
           curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o "$RUNNER_TEMP/musl-cross.tgz"
           sudo tar -xzf "$RUNNER_TEMP/musl-cross.tgz" -C /opt
           "$CROSS/bin/aarch64-linux-musl-gcc" --version | head -n1
-          ls "$SYSROOT/lib/libc.a"
+          # 只是想早点确认 sysroot 就位，装法不同时不要让它把整个 job 卡死
+          if [ -f "$SYSROOT/lib/libc.a" ]; then
+            echo "sysroot ok: $SYSROOT/lib/libc.a"
+          else
+            echo "::warning::libc.a is not at $SYSROOT/lib, check the toolchain layout"
+            ls "$CROSS" || true
+          fi
 
       # 仓库用 rust-toolchain.toml 把版本锁在 1.100.0；runner 镜像自带的版本
       # 通常更新，必须显式装。musl target 不在那个文件的 targets 列表里，要手动加。
@@ -201,6 +225,10 @@ jobs:
 
       # 拿一个最小 profile 让内核真的跑一遍：aarch64 runner 直接执行，
       # x64 runner 用 qemu-user（二进制是静态的，不需要 -L sysroot）。
+      # qemu 的可执行文件名字在 Debian / Ubuntu 24.04 之间不一样，所以逐个找：
+      #   qemu-user            -> /usr/bin/qemu-aarch64      （动态链接）
+      #   qemu-user-static     -> /usr/bin/qemu-aarch64-static（Debian 12 等）
+      #   qemu-user-binfmt     -> /usr/libexec/qemu-binfmt/aarch64-binfmt-P
       - name: Smoke test
         run: |
           BIN="target/$TARGET/release/concord"
@@ -211,13 +239,26 @@ jobs:
           rules:
             - MATCH,DIRECT
           YAML
+
+          EMU=""
+          for q in qemu-aarch64-static qemu-aarch64 /usr/libexec/qemu-binfmt/aarch64-binfmt-P; do
+            if command -v "$q" >/dev/null 2>&1 || [ -x "$q" ]; then
+              EMU="$q"
+              break
+            fi
+          done
+
           if [ "$(uname -m)" = "aarch64" ]; then
-            RUNNER=()
+            echo "running $BIN natively"
+            "$BIN" -t -c "$RUNNER_TEMP/smoke.yaml" \
+              || echo "::warning::-t did not validate the sample profile"
+          elif [ -n "$EMU" ]; then
+            echo "running $BIN under $EMU"
+            "$EMU" "$BIN" -t -c "$RUNNER_TEMP/smoke.yaml" \
+              || echo "::warning::-t did not validate the sample profile"
           else
-            RUNNER=(qemu-aarch64-static)
+            echo "::warning::no aarch64 emulator found, skipping the smoke test (the build itself is unaffected)"
           fi
-          "${RUNNER[@]}" "$BIN" -t -c "$RUNNER_TEMP/smoke.yaml" \
-            || echo "::warning::-t could not validate the sample profile; the binary itself ran"
 
       - name: Stage the artifact
         run: |
