@@ -1,0 +1,47 @@
+name: Build OpenWrt ARM64 (musl)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build static ARM64 release without Tailscale
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          docker run --rm -i -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -e RUSTUP_TOOLCHAIN="$version" -e TARGET=aarch64-unknown-linux-musl \
+            "rust:${version}-alpine" sh -eu <<'BUILD'
+          apk add --no-cache build-base cmake clang clang-dev linux-headers perl python3 git bash pkgconf
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --release --target "$TARGET" -p concord-desktop --features jemalloc
+          install -Dm755 "target/$TARGET/release/concord" dist/concord
+          BUILD
+
+      - name: Verify static executable and package
+        run: |
+          readelf -h dist/concord | grep -E 'Machine: +AArch64'
+          readelf -l -d dist/concord > elf-info.txt
+          if grep -E 'INTERP|NEEDED' elf-info.txt; then
+            echo "Unexpected dynamic dependencies"
+            exit 1
+          fi
+          dist/concord run --help
+          tar -czf concord-openwrt-arm64.tar.gz -C dist concord
+          sha256sum concord-openwrt-arm64.tar.gz > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concord-openwrt-arm64
+          if-no-files-found: error
+          path: |
+            concord-openwrt-arm64.tar.gz
+            SHA256SUMS
