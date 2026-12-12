@@ -32,7 +32,7 @@ jobs:
           for file in dist/concord dist/libconcord_tsnet.so; do
             readelf -h "$file" | grep -E 'Machine: +AArch64'
           done
-          dist/concord --help
+          dist/concord run --help
           tar -czf concord-linux-arm64.tar.gz -C dist concord libconcord_tsnet.so
           sha256sum concord-linux-arm64.tar.gz > SHA256SUMS
 
