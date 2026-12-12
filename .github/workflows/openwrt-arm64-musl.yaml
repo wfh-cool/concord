@@ -21,6 +21,18 @@ jobs:
             -e RUSTUP_TOOLCHAIN="$version" -e TARGET=aarch64-unknown-linux-musl \
             "rust:${version}-alpine" sh -eu <<'BUILD'
           apk add --no-cache build-base cmake clang clang-dev linux-headers perl python3 git bash pkgconf
+          # Cargo passes --target only for target crates. Host build scripts need dlopen for bindgen.
+          cat > /tmp/host-rustc <<'WRAPPER'
+          #!/bin/sh
+          for arg in "$@"; do
+            case "$arg" in
+              --target|--target=*) exec "$@" ;;
+            esac
+          done
+          exec "$@" -C target-feature=-crt-static
+          WRAPPER
+          chmod +x /tmp/host-rustc
+          export RUSTC_WRAPPER=/tmp/host-rustc
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
           cargo build --locked --release --target "$TARGET" -p concord-desktop --features jemalloc
           install -Dm755 "target/$TARGET/release/concord" dist/concord
