@@ -291,7 +291,8 @@ impl RefSmart {
                 });
                 if touch && let Some(row) = rows.get(index) {
                     if live {
-                        self.book.sites.renew(site, now).unwrap().node = row.name.clone();
+                        self.book.sites.renew(site, now);
+                        self.book.sites.set_node(site, row.name);
                     } else {
                         self.book.sites.insert(site, row.name, now);
                     }
@@ -820,7 +821,7 @@ fn book_alignment_and_streaming_selection_match_reference_across_edge_cases() {
     assert_eq!(take_row_allocs(), 0);
 
     // A late dial_succeeded for departed `b` inserts an unknown node and must clear synced_members.
-    live.dial_succeeded(at(t0, 2), &Arc::from("b"), None, Duration::from_millis(50));
+    live.dial_succeeded(at(t0, 2), "b", Duration::from_millis(50));
     let b_arc = reference.book.arc("b");
     super::node::Rtt::observe(
         &mut reference.book.node_mut(&b_arc, at(t0, 2)).connect,
@@ -896,9 +897,8 @@ fn book_alignment_and_streaming_selection_match_reference_across_edge_cases() {
             tls: false,
         };
         let done_at = t0.after(Duration::from_millis(ms));
-        let elapsed = Some(Duration::from_millis(ms));
-        s4_live.flow_answered(&f_ref, done_at, elapsed);
-        s4_ref.book.flow_answered(&f_ref, done_at, &cfg, elapsed);
+        s4_live.flow_answered(&f_ref, done_at);
+        s4_ref.book.flow_answered(&f_ref, done_at, &cfg);
     }
     let t1 = at(t0, 1);
     for (idx, name) in list.iter().enumerate() {

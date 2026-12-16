@@ -108,33 +108,18 @@ impl Outbounds {
         }
     }
 
-    pub fn smart_dial_succeeded(
-        &self,
-        chain: &[Arc<str>],
-        flow: Option<&SmartFlow>,
-        elapsed: Duration,
-    ) {
+    pub fn smart_dial_succeeded(&self, chain: &[Arc<str>], elapsed: Duration) {
         let now = Stamp::now();
-        if let Some(flow) = flow {
-            flow.dial_succeeded(now, elapsed);
-            return;
-        }
         for on in self.smart_on(chain) {
-            on.owner
-                .state()
-                .dial_succeeded(now, on.member, None, elapsed);
+            on.owner.state().dial_succeeded(now, on.member, elapsed);
         }
     }
 
-    /// Allocate the flow IDs before dialing so a new binding cannot claim a pending attempt.
-    pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>) -> Option<SmartFlow> {
+    pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>, tls: bool) -> Option<SmartFlow> {
         let taps: Vec<_> = self
             .smart_on(chain)
             .map(|on| {
-                let tap = on
-                    .owner
-                    .state()
-                    .flow(on.member.clone(), site.clone(), false);
+                let tap = on.owner.state().flow(on.member.clone(), site.clone(), tls);
                 (on.group.clone(), tap)
             })
             .collect();

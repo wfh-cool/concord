@@ -8,7 +8,6 @@ mod public_suffix;
 mod selection_alg;
 mod smart;
 mod smart_clock;
-mod smart_latency;
 mod smart_wire;
 mod views;
 

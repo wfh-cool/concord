@@ -124,16 +124,15 @@ impl Outbounds {
         timeout: Duration,
         history: History,
     ) -> Outcome {
-        let deadline = Instant::now() + timeout;
-        let probe = self.probe(node, url, expected, deadline);
-        let (record, outcome) = match tokio::time::timeout_at(deadline, probe).await {
-            Ok(Ok((delay, matched))) => (
-                ProbeResult::Completed { delay, matched },
-                Outcome::Millis(delay),
-            ),
-            Ok(Err(_)) if Instant::now() < deadline => (ProbeResult::Failed, Outcome::Failed),
-            Ok(Err(_)) | Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
-        };
+        let (record, outcome) =
+            match tokio::time::timeout(timeout, self.probe(node, url, expected, timeout)).await {
+                Ok(Ok((delay, matched))) => (
+                    ProbeResult::Completed { delay, matched },
+                    Outcome::Millis(delay),
+                ),
+                Ok(Err(_)) => (ProbeResult::Failed, Outcome::Failed),
+                Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
+            };
         node.health().record(history, url, record);
         self.shared.emit(|| {
             CoreEvent::Delay(DelayResult {
@@ -150,7 +149,7 @@ impl Outbounds {
         node: &Node,
         url: &str,
         expected: &StatusRanges,
-        deadline: Instant,
+        timeout: Duration,
     ) -> Result<(u16, bool), String> {
         let target = Target::parse(url).map_err(|err| err.to_string())?;
         let unified = self.shared.defaults.unified_delay();
@@ -168,7 +167,7 @@ impl Outbounds {
             Resolved::Unknown => return Err("proxy not found".into()),
         };
         let env = self.env();
-        let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
+        let cx = DialCx::new(&env, Initiator::Other, Some(started + timeout));
         let kind = leaf.info().kind;
         let io = match leaf.connect(&cx, &dst).await {
             Ok(io) => self.watch_first_write(&chain, kind, io),
