@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -34,12 +34,15 @@ jobs:
           done
           dist/concord run --help
           tar -czf concord-linux-arm64.tar.gz -C dist concord libconcord_tsnet.so
-          sha256sum concord-linux-arm64.tar.gz > SHA256SUMS
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: concord-linux-arm64
-          if-no-files-found: error
-          path: |
-            concord-linux-arm64.tar.gz
-            SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S-%6N)
+          archive=concord-linux-arm64.tar.gz
+          checksum=$(sha256sum "$archive")
+          gh release create "$tag" "$archive" \
+            --target "$GITHUB_SHA" \
+            --title "concord-linux-arm64 $tag" \
+            --notes "SHA256: $checksum"
